@@ -16,10 +16,10 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ProcessLifecycleOwner
 import androidx.lifecycle.viewModelScope
-import com.meta.wearable.dat.camera.StreamSession
-import com.meta.wearable.dat.camera.startStreamSession
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.wearables.GlassesStreamSession
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.wearables.startGlassesStreamSession
 import com.meta.wearable.dat.camera.types.StreamConfiguration
-import com.meta.wearable.dat.camera.types.StreamSessionState
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.wearables.StreamSessionState
 import com.meta.wearable.dat.camera.types.VideoQuality
 import com.meta.wearable.dat.core.Wearables
 import com.meta.wearable.dat.core.selectors.AutoDeviceSelector
@@ -36,7 +36,12 @@ import io.livekit.android.events.RoomEvent
 import io.livekit.android.events.collect
 import io.livekit.android.room.Room
 import io.livekit.android.room.participant.Participant
+import io.livekit.android.room.participant.VideoTrackPublishDefaults
+import io.livekit.android.room.datastream.StreamBytesOptions
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.wearables.GlassesPhotoTaker
 import io.livekit.android.room.track.CameraPosition
+import io.livekit.android.room.track.VideoEncoding
+import livekit.org.webrtc.RtpParameters
 import io.livekit.android.room.track.LocalVideoTrack
 import io.livekit.android.room.track.LocalVideoTrackOptions
 import io.livekit.android.room.track.Track
@@ -51,9 +56,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import livekit.org.webrtc.CameraXHelper
 import livekit.org.webrtc.VideoFrame
 import livekit.org.webrtc.VideoSink
@@ -150,6 +157,9 @@ data class LiveKitUiState(
     // glasses video is still establishing, instead of flashing the "put them
     // on" reminder over a call that is only warming up.
     val videoEstablishing: Boolean = false,
+    // Glasses camera stays off (LED dark) and opens only when the agent asks
+    // to look; the screen then explains it is off on purpose.
+    val cameraOnDemand: Boolean = false,
     val caption: Caption? = null,
     val card: UiCard? = null,
     // LiveKit is re-establishing a dropped connection mid-call: still
@@ -177,6 +187,7 @@ class LiveKitSessionViewModel(
 
     companion object {
         private const val TAG = "LiveKitSession"
+        private const val APPLE_MUSIC = "com.apple.android.music"
         private const val AGENT_STATE_ATTRIBUTE = "lk.agent.state"
         private const val MAX_ZOOM = 8f
         private const val FROZEN_JPEG_QUALITY = 90
@@ -197,6 +208,14 @@ class LiveKitSessionViewModel(
         // A video-call SDK defaults to the selfie camera; this app is a pair
         // of eyes on the world, so it opens on the back camera.
         videoTrackCaptureDefaults = LocalVideoTrackOptions(position = CameraPosition.BACK)
+        // The agent only looks at about one frame a second, and a small server
+        // (free e2-micro) stutters decoding 15 fps. Send few, sharp frames:
+        // keep resolution for vision, drop frame rate, one layer only.
+        videoTrackPublishDefaults = VideoTrackPublishDefaults(
+            videoEncoding = VideoEncoding(maxBitrate = 600_000, maxFps = 3),
+            simulcast = false,
+            degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION,
+        )
     }
 
     private val frameGrabber = FrameGrabber()
@@ -204,8 +223,11 @@ class LiveKitSessionViewModel(
 
     // MARK: Glasses feed (DAT stream -> LiveKit bridge)
 
-    private val glassesSelector: DeviceSelector = AutoDeviceSelector()
-    private var glassesSession: StreamSession? = null
+    private val glassesSelector: DeviceSelector by lazy {
+        WearablesInit.ensure(getApplication())
+        AutoDeviceSelector()
+    }
+    private var glassesSession: GlassesStreamSession? = null
     private val glassesFeedJobs = mutableListOf<Job>()
 
     // Wi-Fi Direct link negotiation between phone and glasses is flaky in
@@ -214,6 +236,14 @@ class LiveKitSessionViewModel(
     // after a stall. Recovery resets the budget; three failures rest.
     private var glassesRetryJob: Job? = null
     private var glassesRetryCount = 0
+    private var lastGlassesRestartAt = 0L
+    private val cameraOnDemand = true
+    private val cameraIdleOffMs = 20_000L
+    private val musicHangupDelayMs = 4_000L
+    private var cameraOffJob: Job? = null
+    private val photoTaker by lazy { GlassesPhotoTaker { glassesSelector } }
+    private var photoIdleJob: Job? = null
+    private val glassesRestartCooldownMs = 30_000L
     private val glassesStallMs = 10_000L
     private val glassesMaxRetries = 3
 
@@ -232,6 +262,17 @@ class LiveKitSessionViewModel(
         .build()
 
     init {
+        // The agent asks for a photo with this RPC; the glasses camera opens,
+        // and closes again after cameraIdleOffMs without another request.
+        room.localParticipant.registerRpcMethod("camera.open") { _ -> openCameraForLook() }
+        // Preferred: one still photo (LED flashes once, like Meta AI) sent back
+        // to the agent as a byte stream on topic "vc.photo".
+        room.localParticipant.registerRpcMethod("camera.photo") { data ->
+            takePhotoForAgent(data.callerIdentity)
+        }
+        // The agent's play_music tool: hand the request to Apple Music, then end
+        // the call so the music plays as normal media audio, not call audio.
+        room.localParticipant.registerRpcMethod("music.play") { data -> playMusic(data.payload) }
         if (cameraProvider.isSupported(application)) {
             CameraCapturerUtils.registerCameraProvider(cameraProvider)
         }
@@ -568,11 +609,13 @@ class LiveKitSessionViewModel(
             connectedEngine = engine
             connectedAssistive = assistive
             room.localParticipant.setMicrophoneEnabled(true)
+            // Keep the call (mic included) alive when the screen locks.
+            StreamingService.start(getApplication(), reason = "call")
             // Video failure (emulator, permission denied, glasses hiccup)
             // degrades to voice-only rather than killing the call.
             try {
                 val track = if (glasses) {
-                    ensureGlassesFeed()
+                    if (!cameraOnDemand) ensureGlassesFeed()
                     val capturer = GlassesVideoCapturer()
                     val glassesTrack = room.localParticipant.createVideoTrack(
                         name = "glasses",
@@ -583,7 +626,11 @@ class LiveKitSessionViewModel(
                     room.localParticipant.publishVideoTrack(glassesTrack)
                     glassesTrack
                 } else {
-                    room.localParticipant.setCameraEnabled(true)
+                    // Camera start/stop can block on the camera thread; never on
+                    // main (that froze the app into an ANR), and never forever.
+                    withContext(Dispatchers.IO) {
+                        withTimeoutOrNull(8_000) { room.localParticipant.setCameraEnabled(true) }
+                    } ?: Log.w(TAG, "phone camera did not start in time")
                     room.localParticipant
                         .getTrackPublication(Track.Source.CAMERA)?.track as? LocalVideoTrack
                 }
@@ -597,10 +644,11 @@ class LiveKitSessionViewModel(
                     state = SessionState.Connected,
                     zoomFactor = 1f,
                     // Establishing only if the glasses feed is not already live.
-                    videoEstablishing = glasses && !it.glassesStreaming,
+                    videoEstablishing = glasses && !cameraOnDemand && !it.glassesStreaming,
+                    cameraOnDemand = glasses && cameraOnDemand,
                 )
             }
-            if (glasses) startVideoEstablishGrace()
+            if (glasses && !cameraOnDemand) startVideoEstablishGrace()
             refreshAgentStatus()
         } catch (e: Exception) {
             Log.w(TAG, "call failed: ${e.message}")
@@ -644,6 +692,12 @@ class LiveKitSessionViewModel(
         connectedAssistive = null
         captionClearJob?.cancel()
         videoEstablishingJob?.cancel()
+        if (cameraOnDemand) {
+            cameraOffJob?.cancel()
+            stopGlassesFeed()
+            photoIdleJob?.cancel()
+            viewModelScope.launch { photoTaker.close() }
+        }
         dismissedCardUuid = null
         _uiState.update {
             it.copy(
@@ -670,6 +724,7 @@ class LiveKitSessionViewModel(
             disconnectInternal()
             stopPreview()
             stopGlassesFeed()
+            StreamingService.stop(getApplication(), reason = "call")
             glassesCapturer = null
             _uiState.update { LiveKitUiState() }
         }
@@ -682,6 +737,10 @@ class LiveKitSessionViewModel(
         val idle = state.state == SessionState.Disconnected || state.state is SessionState.Failed
         if (!idle || state.previewTrack != null) return
         val glasses = SettingsManager.captureSource == CaptureSource.GLASSES
+        if (glasses && cameraOnDemand) {
+            _uiState.update { it.copy(isGlassesSource = true, cameraOnDemand = true) }
+            return
+        }
         try {
             val track = if (glasses) {
                 ensureGlassesFeed()
@@ -707,11 +766,14 @@ class LiveKitSessionViewModel(
         val track = _uiState.value.previewTrack ?: return
         _uiState.update { it.copy(previewTrack = null) }
         if (grabberTrack == track) attachGrabber(null)
-        try {
-            track.stopCapture()
-            track.dispose()
-        } catch (e: Exception) {
-            Log.w(TAG, "preview stop failed: ${e.message}")
+        // stopCapture can block on the camera thread: keep it off main.
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                track.stopCapture()
+                track.dispose()
+            } catch (e: Exception) {
+                Log.w(TAG, "preview stop failed: ${e.message}")
+            }
         }
     }
 
@@ -725,11 +787,25 @@ class LiveKitSessionViewModel(
      * locks, matching the old DAT streaming path.
      */
     private fun ensureGlassesFeed() {
-        if (glassesSession != null) return
+        // A feed that died (glasses disconnected, retries used up) must not block
+        // every later call: tear it down and start fresh with a new retry budget.
+        val existing = glassesSession
+        if (existing != null) {
+            val st = existing.state.value
+            if (st != StreamSessionState.STOPPED && st != StreamSessionState.CLOSED) return
+            // Each restart makes the glasses chime and blink. When they are not
+            // available (not worn, link down) restarting every few seconds just
+            // loops the chime, so allow a fresh start at most every 30 s.
+            val sinceLast = android.os.SystemClock.elapsedRealtime() - lastGlassesRestartAt
+            if (sinceLast < glassesRestartCooldownMs) return
+            Log.i(TAG, "glasses feed was $st; restarting it")
+            stopGlassesFeed()
+            glassesRetryCount = 0
+        }
+        lastGlassesRestartAt = android.os.SystemClock.elapsedRealtime()
         WearablesInit.ensure(getApplication())
         StreamingService.start(getApplication())
-        val session = Wearables.startStreamSession(
-            getApplication(),
+        val session = Wearables.startGlassesStreamSession(
             glassesSelector,
             // Match iOS. Only 2, 7, 15, 24 and 30 are legal frame rates; anything
             // else is snapped to a rung, so the 3 previously requested here was
@@ -738,7 +814,7 @@ class LiveKitSessionViewModel(
             // documented ladder, which lowers resolution BEFORE frame rate, so
             // the risk is losing the 504x896 tier. Drop back down if the source
             // reports 360x640 or background CPU becomes a problem.
-            StreamConfiguration(videoQuality = VideoQuality.HIGH, 15),
+            StreamConfiguration(videoQuality = VideoQuality.HIGH, frameRate = 15),
         )
         glassesSession = session
         // Conversion is a plain memcpy but runs per frame; keep it off main.
@@ -794,6 +870,136 @@ class LiveKitSessionViewModel(
             stopGlassesFeed()
             ensureGlassesFeed()
         }
+    }
+
+    /** RPC from the agent: take one glasses photo and stream it back to the caller. */
+    private suspend fun takePhotoForAgent(caller: Participant.Identity): String {
+        if (!_uiState.value.isGlassesSource) return "unsupported"
+        return try {
+            WearablesInit.ensure(getApplication())
+            val started = android.os.SystemClock.elapsedRealtime()
+            val raw = photoTaker.take()
+            // Glasses stills arrive as HEIC; send a plain JPEG the agent can read.
+            val jpeg = withContext(Dispatchers.Default) { toJpeg(raw) }
+            Log.i(TAG, "glasses photo ${raw.size / 1024} KB -> jpeg ${jpeg.size / 1024} KB in ${android.os.SystemClock.elapsedRealtime() - started} ms")
+            val file = java.io.File(getApplication<Application>().cacheDir, "look.jpg")
+            withContext(Dispatchers.IO) { file.writeBytes(jpeg) }
+            room.localParticipant.sendFile(
+                file,
+                StreamBytesOptions(
+                    topic = "vc.photo",
+                    destinationIdentities = listOf(caller),
+                    mimeType = "image/jpeg",
+                ),
+            ).getOrThrow()
+            // Keep the photo session open until the call ends: closing it plays a
+            // chime on the glasses that talks over the assistant's answer. An
+            // open photo session does not light the LED; only a capture does.
+            photoIdleJob?.cancel()
+            "sent:${jpeg.size}"
+        } catch (e: Exception) {
+            Log.w(TAG, "glasses photo failed: ${e.message}", e)
+            "error:${e.message}"
+        }
+    }
+
+    private fun playMusic(query: String): String {
+        val app = getApplication<Application>()
+        if (app.packageManager.getLaunchIntentForPackage(APPLE_MUSIC) == null) {
+            return "Apple Music is not installed"
+        }
+        Log.i(TAG, "music.play: $query")
+        viewModelScope.launch {
+            // Let the assistant say what it is playing before the call ends.
+            delay(musicHangupDelayMs)
+            stop()
+            delay(500)
+            // Apple Music's own media session accepts "play from search" (its
+            // MediaBrowserService rejects other apps). If it is not running yet,
+            // open it and retry once its session appears.
+            if (playViaActiveSession(query)) return@launch
+            app.packageManager.getLaunchIntentForPackage(APPLE_MUSIC)?.let {
+                try {
+                    app.startActivity(it.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+                } catch (e: Exception) {
+                    Log.w(TAG, "Apple Music did not open: ${e.message}")
+                }
+            }
+            repeat(10) {
+                delay(1_000)
+                if (playViaActiveSession(query)) return@launch
+            }
+            Log.w(TAG, "Apple Music never accepted the request")
+        }
+        return "ok"
+    }
+
+    /** Tell Apple Music's active media session to play [query]; true once it plays.
+     *  Needs Notification access for MediaAccessListener (Android's rule for
+     *  controlling other apps' media). */
+    private suspend fun playViaActiveSession(query: String): Boolean = withContext(Dispatchers.Main) {
+        val app = getApplication<Application>()
+        val msm = app.getSystemService(android.media.session.MediaSessionManager::class.java)
+        val controller = try {
+            msm.getActiveSessions(
+                android.content.ComponentName(app, com.meta.wearable.dat.externalsampleapps.cameraaccess.music.MediaAccessListener::class.java),
+            ).firstOrNull { it.packageName == APPLE_MUSIC }
+        } catch (e: SecurityException) {
+            Log.w(TAG, "no notification access; cannot control Apple Music")
+            null
+        } ?: return@withContext false
+        controller.transportControls.playFromSearch(query, android.os.Bundle())
+        val ok = withTimeoutOrNull(8_000) {
+            while (true) {
+                val st = controller.playbackState?.state
+                if (st == android.media.session.PlaybackState.STATE_PLAYING ||
+                    st == android.media.session.PlaybackState.STATE_BUFFERING
+                ) break
+                delay(250)
+            }
+            true
+        } ?: false
+        Log.i(TAG, "Apple Music play-from-search: ok=$ok state=${controller.playbackState?.state}")
+        ok
+    }
+
+    /** HEIC/JPEG bytes -> upright JPEG, longest side at most 1280 px. */
+    private fun toJpeg(bytes: ByteArray): ByteArray {
+        val src = android.graphics.ImageDecoder.createSource(java.nio.ByteBuffer.wrap(bytes))
+        val bitmap = android.graphics.ImageDecoder.decodeBitmap(src) { decoder, info, _ ->
+            val w = info.size.width
+            val h = info.size.height
+            val scale = minOf(1f, 1280f / maxOf(w, h))
+            if (scale < 1f) decoder.setTargetSize((w * scale).toInt(), (h * scale).toInt())
+            decoder.allocator = android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE
+        }
+        val out = java.io.ByteArrayOutputStream()
+        bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out)
+        bitmap.recycle()
+        return out.toByteArray()
+    }
+
+    /** RPC from the agent: open the glasses camera for a photo. */
+    private suspend fun openCameraForLook(): String {
+        if (!_uiState.value.isGlassesSource || !cameraOnDemand) return "ok"
+        // The glasses allow one session at a time: free the photo session first.
+        photoIdleJob?.cancel()
+        photoTaker.close()
+        withContext(Dispatchers.Main) {
+            Log.i(TAG, "camera.open requested by agent")
+            // An explicit request skips the restart cooldown: drop a dead session.
+            val st = glassesSession?.state?.value
+            if (st == StreamSessionState.STOPPED || st == StreamSessionState.CLOSED) stopGlassesFeed()
+            ensureGlassesFeed()
+            cameraOffJob?.cancel()
+            cameraOffJob = viewModelScope.launch {
+                delay(cameraIdleOffMs)
+                Log.i(TAG, "camera idle ${cameraIdleOffMs}ms; turning glasses camera off")
+                stopGlassesFeed()
+            }
+        }
+        val live = withTimeoutOrNull(12_000) { uiState.first { it.glassesStreaming } } != null
+        return if (live) "ok" else "unavailable"
     }
 
     private fun stopGlassesFeed() {

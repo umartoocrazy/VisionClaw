@@ -13,7 +13,7 @@
 package com.meta.wearable.dat.externalsampleapps.cameraaccess.stream
 
 import android.graphics.Bitmap
-import com.meta.wearable.dat.camera.types.StreamSessionState
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.wearables.StreamSessionState
 
 enum class StreamingMode { GLASSES, PHONE }
 

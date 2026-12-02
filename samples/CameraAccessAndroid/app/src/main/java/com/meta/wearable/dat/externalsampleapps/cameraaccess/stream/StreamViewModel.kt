@@ -24,11 +24,11 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
-import com.meta.wearable.dat.camera.StreamSession
-import com.meta.wearable.dat.camera.startStreamSession
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.wearables.GlassesStreamSession
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.wearables.startGlassesStreamSession
 import com.meta.wearable.dat.camera.types.PhotoData
 import com.meta.wearable.dat.camera.types.StreamConfiguration
-import com.meta.wearable.dat.camera.types.StreamSessionState
+import com.meta.wearable.dat.externalsampleapps.cameraaccess.wearables.StreamSessionState
 import com.meta.wearable.dat.camera.types.VideoFrame
 import com.meta.wearable.dat.camera.types.VideoQuality
 import com.meta.wearable.dat.core.Wearables
@@ -58,8 +58,8 @@ class StreamViewModel(
     private val INITIAL_STATE = StreamUiState()
   }
 
-  private val deviceSelector: DeviceSelector = wearablesViewModel.deviceSelector
-  private var streamSession: StreamSession? = null
+  private val deviceSelector: DeviceSelector get() = wearablesViewModel.deviceSelector
+  private var streamSession: GlassesStreamSession? = null
 
   private val _uiState = MutableStateFlow(INITIAL_STATE)
   val uiState: StateFlow<StreamUiState> = _uiState.asStateFlow()
@@ -79,11 +79,10 @@ class StreamViewModel(
     StreamingService.start(getApplication())
 
     val streamSession =
-        Wearables.startStreamSession(
-                getApplication(),
-                deviceSelector,
+        Wearables.startGlassesStreamSession(
+            deviceSelector,
                 // Match iOS: highest resolution, legal frame rate (see LiveKitSessionViewModel).
-                StreamConfiguration(videoQuality = VideoQuality.HIGH, 15),
+                StreamConfiguration(videoQuality = VideoQuality.HIGH, frameRate = 15),
             )
             .also { streamSession = it }
     _uiState.update { it.copy(streamingMode = StreamingMode.GLASSES) }

@@ -296,9 +296,13 @@ fun LiveKitStreamScreen(
                         "Device '${glassesIssue.deviceName}' requires an update to work with this app."
                 GlassesIssue.Reconnecting ->
                     "Reconnecting to glasses" to "Make sure your glasses are on and the hinges are open."
-                null ->
+                null -> if (uiState.cameraOnDemand) {
+                    "Camera off" to
+                        "It turns on by itself when you ask about what you see, then off again."
+                } else {
                     "Put on your glasses" to
                         "Open the hinges and put them on. The camera turns off when they're folded or off your face."
+                }
             }
             Column(
                 modifier = Modifier.align(Alignment.Center).padding(horizontal = 32.dp),

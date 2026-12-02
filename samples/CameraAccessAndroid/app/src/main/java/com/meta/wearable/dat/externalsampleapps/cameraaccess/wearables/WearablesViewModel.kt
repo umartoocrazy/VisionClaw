@@ -47,7 +47,11 @@ class WearablesViewModel(application: Application) : AndroidViewModel(applicatio
   val uiState: StateFlow<WearablesUiState> = _uiState.asStateFlow()
 
   // AutoDeviceSelector automatically selects the first available wearable device
-  val deviceSelector: DeviceSelector = AutoDeviceSelector()
+  // DAT 1.x: the selector needs Wearables initialized first, so build it lazily.
+  val deviceSelector: DeviceSelector by lazy {
+    WearablesInit.ensure(getApplication())
+    AutoDeviceSelector()
+  }
   private var deviceSelectorJob: Job? = null
 
   private var monitoringStarted = false
@@ -63,7 +67,7 @@ class WearablesViewModel(application: Application) : AndroidViewModel(applicatio
     // Monitor device selector for active device
     deviceSelectorJob =
         viewModelScope.launch {
-          deviceSelector.activeDevice(Wearables.devices).collect { device ->
+          deviceSelector.activeDeviceFlow().collect { device ->
             _uiState.update { it.copy(hasActiveDevice = device != null) }
           }
         }
@@ -73,7 +77,7 @@ class WearablesViewModel(application: Application) : AndroidViewModel(applicatio
       Wearables.registrationState.collect { value ->
         val previousState = _uiState.value.registrationState
         val showGettingStartedSheet =
-            value is RegistrationState.Registered && previousState is RegistrationState.Registering
+            value == RegistrationState.REGISTERED && previousState == RegistrationState.REGISTERING
         _uiState.update {
           it.copy(registrationState = value, isGettingStartedSheetVisible = showGettingStartedSheet)
         }

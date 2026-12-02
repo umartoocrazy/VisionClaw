@@ -36,7 +36,13 @@ class StreamingService : Service() {
     private const val NOTIFICATION_ID = 1001
     private const val WAKELOCK_TAG = "VisionClaw::StreamingWakeLock"
 
-    fun start(context: Context) {
+    // Why the service is up: "glasses" (DAT video feed) and/or "call" (live
+    // voice call, which needs the microphone while the screen is off).
+    private val holders = mutableSetOf<String>()
+
+    @Synchronized
+    fun start(context: Context, reason: String = "glasses") {
+      holders += reason
       val intent =
           Intent(context, StreamingService::class.java).apply { `package` = context.packageName }
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -46,11 +52,17 @@ class StreamingService : Service() {
       }
     }
 
-    fun stop(context: Context) {
+    @Synchronized
+    fun stop(context: Context, reason: String = "glasses") {
+      holders -= reason
+      if (holders.isNotEmpty()) return
       val intent =
           Intent(context, StreamingService::class.java).apply { `package` = context.packageName }
       context.stopService(intent)
     }
+
+    @Synchronized
+    internal fun callActive(): Boolean = "call" in holders
   }
 
   private var wakeLock: PowerManager.WakeLock? = null
@@ -69,11 +81,7 @@ class StreamingService : Service() {
     val notification = createNotification()
 
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-      startForeground(
-          NOTIFICATION_ID,
-          notification,
-          ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
-      )
+      startForeground(NOTIFICATION_ID, notification, serviceType())
     } else {
       startForeground(NOTIFICATION_ID, notification)
     }
@@ -81,6 +89,21 @@ class StreamingService : Service() {
     acquireWakeLock()
 
     return START_STICKY
+  }
+
+  /** Connected-device for the glasses link, plus microphone during a call so
+   *  Android keeps the mic live when the screen is off (Android 14+ rule). */
+  private fun serviceType(): Int {
+    fun granted(p: String) =
+        checkSelfPermission(p) == android.content.pm.PackageManager.PERMISSION_GRANTED
+    var type = 0
+    if (granted(android.Manifest.permission.BLUETOOTH_CONNECT)) {
+      type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+    }
+    if (callActive() && granted(android.Manifest.permission.RECORD_AUDIO)) {
+      type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+    }
+    return if (type == 0) ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE else type
   }
 
   override fun onDestroy() {
