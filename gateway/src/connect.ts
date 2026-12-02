@@ -515,6 +515,16 @@ export function registerConnectRoutes(
       res.status(401).json({ error: { message: "invalid or missing gateway token" } });
       return;
     }
+    // Without an Anthropic key there is no vault: list every app as not connected.
+    if (!process.env.ANTHROPIC_API_KEY) {
+      res.json({
+        apps: activeApps().map((a) => ({
+          id: a.id, displayName: a.displayName, connected: false,
+          available: appAvailable(a), healthy: null, needs_reconnect: false,
+        })),
+      });
+      return;
+    }
     try {
       const { vaultId } = await ensureUser(userId);
       const credentialByUrl = new Map<string, string>();

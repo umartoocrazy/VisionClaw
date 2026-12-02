@@ -35,6 +35,9 @@ initStore(config.storePath);
 await initAuth();
 
 const app = express();
+// Caddy (HTTPS) proxies from 127.0.0.1: trust its X-Forwarded-For so req.ip is the real
+// client (per-IP rate limits), but only from loopback so direct clients can't spoof it.
+app.set("trust proxy", "loopback");
 // 5mb: task requests may carry a base64 camera frame (~200-400KB typical).
 app.use(express.json({ limit: "5mb" }));
 
@@ -467,8 +470,116 @@ app.post("/livekit-token", async (req, res) => {
   // no agent at all (observed live -- ~90s dead window after every hangup).
   const room = `vc-${userId}-${Date.now().toString(36)}`;
   at.addGrant({ roomJoin: true, room, canPublish: true, canSubscribe: true });
+  if (PRIMARY_AGENT_NAME) {
+    // Fire and forget: the client can start joining while we place the agent.
+    void dispatchWithFallback(room, { LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET });
+  }
   res.json({ url: LIVEKIT_URL, room, token: await at.toJwt() });
 });
+
+// Primary/backup agent dispatch. With PRIMARY_AGENT_NAME set, workers are named
+// (agent_name) and LiveKit no longer auto-dispatches, so the gateway places the
+// agent: the primary (home phone) first. If no primary worker ACCEPTS the job
+// within PRIMARY_AGENT_TIMEOUT_MS (phone off / offline), or one accepts but has
+// not JOINED within PRIMARY_JOIN_TIMEOUT_MS (slow mobile data can take ~6s to
+// join), the primary dispatch is cancelled and the backup (LiveKit Cloud) is
+// dispatched. If a late primary still turns up next to the backup, it is removed
+// so the user never hears two agents.
+const PRIMARY_AGENT_NAME = process.env.PRIMARY_AGENT_NAME ?? "";
+const BACKUP_AGENT_NAME = process.env.BACKUP_AGENT_NAME ?? "";
+const PRIMARY_AGENT_TIMEOUT_MS = Number(process.env.PRIMARY_AGENT_TIMEOUT_MS ?? 6000);
+const PRIMARY_JOIN_TIMEOUT_MS = Number(process.env.PRIMARY_JOIN_TIMEOUT_MS ?? 20000);
+const AGENT_KIND = 4; // ParticipantInfo.Kind.AGENT
+
+async function dispatchWithFallback(
+  room: string,
+  lk: { LIVEKIT_URL: string; LIVEKIT_API_KEY: string; LIVEKIT_API_SECRET: string },
+): Promise<void> {
+  const { AgentDispatchClient, RoomServiceClient } = await import("livekit-server-sdk");
+  const host = lk.LIVEKIT_URL.replace(/^ws/, "http");
+  const dispatch = new AgentDispatchClient(host, lk.LIVEKIT_API_KEY, lk.LIVEKIT_API_SECRET);
+  const rooms = new RoomServiceClient(host, lk.LIVEKIT_API_KEY, lk.LIVEKIT_API_SECRET);
+  const backup = async (why: string) => {
+    if (!BACKUP_AGENT_NAME) {
+      console.warn(`[dispatch] ${room}: ${why}; no BACKUP_AGENT_NAME set`);
+      return;
+    }
+    console.warn(`[dispatch] ${room}: ${why}; using backup ${BACKUP_AGENT_NAME}`);
+    try {
+      await dispatch.createDispatch(room, BACKUP_AGENT_NAME);
+    } catch (err) {
+      console.error(`[dispatch] ${room}: backup dispatch failed:`, err);
+    }
+  };
+
+  let primaryId: string;
+  try {
+    primaryId = (await dispatch.createDispatch(room, PRIMARY_AGENT_NAME)).id;
+  } catch (err) {
+    await backup(`primary dispatch failed (${String(err)})`);
+    return;
+  }
+
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const agents = async () => {
+    try {
+      return (await rooms.listParticipants(room)).filter(
+        (p) => p.kind === AGENT_KIND || p.identity.startsWith("agent-"),
+      );
+    } catch {
+      return []; // room may not be visible yet
+    }
+  };
+
+  const start = Date.now();
+  let accepted = false;
+  for (;;) {
+    await sleep(750);
+    if ((await agents()).length > 0) {
+      console.log(`[dispatch] ${room}: primary ${PRIMARY_AGENT_NAME} joined after ${Date.now() - start}ms`);
+      return;
+    }
+    if (!accepted) {
+      try {
+        const d = await dispatch.getDispatch(primaryId, room);
+        accepted = (d?.state?.jobs?.length ?? 0) > 0;
+        if (accepted) console.log(`[dispatch] ${room}: primary accepted after ${Date.now() - start}ms, waiting for join`);
+      } catch {
+        // treat as not accepted yet
+      }
+    }
+    const limit = accepted ? PRIMARY_JOIN_TIMEOUT_MS : PRIMARY_AGENT_TIMEOUT_MS;
+    if (Date.now() - start >= limit) break;
+  }
+
+  try {
+    await dispatch.deleteDispatch(primaryId, room);
+  } catch (err) {
+    console.warn(`[dispatch] ${room}: could not cancel primary dispatch:`, err);
+  }
+  await backup(
+    accepted
+      ? `primary ${PRIMARY_AGENT_NAME} accepted but did not join within ${PRIMARY_JOIN_TIMEOUT_MS}ms`
+      : `no ${PRIMARY_AGENT_NAME} worker accepted within ${PRIMARY_AGENT_TIMEOUT_MS}ms`,
+  );
+
+  // Safety net: a primary that was already starting can still join after the
+  // backup was sent. Keep the backup (the user may be talking to it) and remove
+  // the late primary.
+  const watchUntil = Date.now() + 45000;
+  while (Date.now() < watchUntil) {
+    await sleep(2000);
+    const present = await agents();
+    if (present.length < 2) continue;
+    for (const p of present) {
+      if (p.attributes?.["lk.agent_name"] === PRIMARY_AGENT_NAME) {
+        console.warn(`[dispatch] ${room}: late primary joined next to backup; removing ${p.identity}`);
+        await rooms.removeParticipant(room, p.identity).catch(() => {});
+      }
+    }
+    return;
+  }
+}
 
 // OTA install page: static files on the volume, uploaded out of band. Public
 // by design -- the ipa is development-signed and installs only on provisioned

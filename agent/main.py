@@ -33,7 +33,7 @@ import aiohttp
 from google import genai
 from google.genai import types as genai_types
 from livekit import rtc
-from PIL import Image
+from PIL import Image, ImageOps
 from livekit.agents import (
     Agent,
     AgentSession,
@@ -41,9 +41,11 @@ from livekit.agents import (
     RoomInputOptions,
     RunContext,
     WorkerOptions,
+    JobExecutorType,
     cli,
     function_tool,
 )
+from livekit.agents.llm import ToolResult
 from livekit.agents.voice import VoiceActivityVideoSampler
 from livekit.plugins import google, openai
 from openai.types.beta.realtime.session import TurnDetection
@@ -53,7 +55,17 @@ logger = logging.getLogger("visionclaw-agent")
 INSTRUCTIONS = """You are VisionClaw, an AI assistant the user talks to while showing you the
 world through their phone camera or smart glasses. Keep responses concise and natural.
 
-You can see live video. Answer visual questions directly from what you see.
+The camera is OFF between looks (to keep the glasses light dark and save battery), so you
+cannot see anything until you call the look tool -- look switches the camera on by itself and
+takes a fresh photo. Whenever the user asks about what they see or what is in front of them
+(what am I looking at, what is this, read this, what color, describe this...), ALWAYS call look,
+every time, even for a repeated question. NEVER say the camera is off, that you cannot see, or
+ask the user to turn the camera on -- just call look. The photo then arrives as the user's next
+message: answer from that photo only, never from an earlier description. For all other
+questions answer directly without calling look.
+
+To play music (a song, artist, album, playlist or mood), call play_music. It plays in Apple
+Music on the user's phone and ends this call so the music sounds good.
 
 The browse tool is your computer-use agent: it drives a real web browser on a live site, both
 to read and to ACT. Use it for anything that happens on a website -- shopping (add an item to a
@@ -227,7 +239,7 @@ class Tracer:
                 return
             batch, self._events = self._events, []
             try:
-                async with aiohttp.ClientSession() as http:
+                async with _gateway_http() as http:
                     async with http.post(
                         f"{_gateway_url()}/trace",
                         headers=_gateway_headers(self.user_id),
@@ -270,6 +282,8 @@ class Userdata:
     # model tends to re-fire the tool when the first is slow (double-fire), and
     # two live CUA runs mean double cost and duplicate relays.
     browse_job: "asyncio.Future[str] | None" = None
+    # Waiting look: the phone streams the glasses photo back on topic "vc.photo".
+    photo_waiter: "asyncio.Future[bytes] | None" = None
 
 
 _RELAY_STOPWORDS = {"finished", "earlier", "result", "research", "summary", "shopping", "however", "because"}
@@ -301,6 +315,162 @@ def _get_search_client() -> genai.Client:
     if _search_client is None:
         _search_client = genai.Client()
     return _search_client
+
+
+def _phone_identity(ud: "Userdata") -> str | None:
+    room = ud.room
+    if room is None:
+        return None
+    for p in room.remote_participants.values():
+        if not p.identity.startswith("agent-"):
+            return p.identity
+    return None
+
+
+def _normalize_photo(jpeg: bytes) -> bytes:
+    """Upright, at most 1280 px, re-encoded: glasses stills can be large."""
+    img = ImageOps.exif_transpose(Image.open(io.BytesIO(jpeg))).convert("RGB")
+    img.thumbnail((1280, 1280))
+    out = io.BytesIO()
+    img.save(out, format="JPEG", quality=85)
+    return out.getvalue()
+
+
+async def _take_glasses_photo(ud: "Userdata") -> tuple[bytes | None, bool]:
+    """One still from the glasses (LED flashes once, like Meta AI). Returns
+    (jpeg, supported): supported is False only when the app has no photo RPC
+    (old app, phone camera), which is the one case the video path is used."""
+    ident = _phone_identity(ud)
+    if ident is None or ud.room is None:
+        return None, False
+    loop = asyncio.get_running_loop()
+    ud.photo_waiter = loop.create_future()
+    try:
+        res = await ud.room.local_participant.perform_rpc(
+            destination_identity=ident, method="camera.photo", payload="", response_timeout=60.0,
+        )
+    except rtc.RpcError as e:
+        logger.info("camera.photo not available: %s", e)
+        # UNSUPPORTED_METHOD (1400) = app without the photo RPC.
+        return None, e.code != 1400
+    except Exception as e:
+        logger.info("camera.photo failed: %s", e)
+        return None, True
+    try:
+        logger.info("camera.photo -> %s", res[:120])
+        if res == "unsupported":
+            return None, False
+        if not res.startswith("sent"):
+            return None, True
+        jpeg = await asyncio.wait_for(ud.photo_waiter, timeout=15.0)
+        return await asyncio.to_thread(_normalize_photo, jpeg), True
+    except Exception as e:
+        logger.info("camera.photo result lost: %s", e)
+        return None, True
+    finally:
+        ud.photo_waiter = None
+
+
+async def _fresh_view_jpeg(ud: "Userdata") -> bytes | None:
+    """A fresh image of what the user sees: a glasses still if possible, else a
+    frame from the (on-demand) video track."""
+    jpeg, supported = await _take_glasses_photo(ud)
+    if jpeg or supported:
+        # Never fall back to video on the glasses: it keeps the LED blinking.
+        return jpeg
+    await _open_glasses_camera(ud)
+    await asyncio.sleep(0.1)
+    b64 = encode_latest_frame(ud.frames)
+    return base64.b64decode(b64) if b64 else None
+
+
+async def _open_glasses_camera(ud: "Userdata") -> None:
+    """Ask the phone to switch the glasses camera on (it is off between looks so
+    the glasses LED stays dark), then wait for a frame taken after it opened.
+    Older apps without the RPC, or the phone camera, just keep the latest frame."""
+    room = ud.room
+    if room is None:
+        return
+    phones = [p for p in room.remote_participants.values() if not p.identity.startswith("agent-")]
+    if not phones:
+        return
+    try:
+        res = await room.local_participant.perform_rpc(
+            destination_identity=phones[0].identity, method="camera.open", payload="",
+            response_timeout=15.0,
+        )
+    except Exception as e:  # app without the handler, or the camera did not open
+        logger.info("camera.open not available: %s", e)
+        return
+    opened = time.time()
+    logger.info("camera.open -> %s", res)
+    # Skip the first frames after the camera wakes (exposure still settling).
+    deadline = opened + 4.0
+    while time.time() < deadline:
+        if ud.frames.arrived_at >= opened + 0.6:
+            return
+        await asyncio.sleep(0.1)
+
+
+@function_tool
+async def look(ctx: RunContext[Userdata], question: str):
+    """Take a fresh photo with the user's glasses camera of what they see RIGHT NOW.
+    Call this EVERY time the user asks anything about what they see, what is in front
+    of them, what something is, or to read something -- even if you answered a similar
+    question a moment ago: their view changes constantly and earlier views are
+    outdated. The photo then arrives as the user's next message; answer from it."""
+    ud = ctx.userdata
+    rt = ctx.session.current_agent.realtime_llm_session
+    # Gemini Live answers from the photo only if it arrives as a user turn AFTER
+    # the tool response (a frame attached any other way is ignored or answered
+    # stale). The tool response itself is silent (reply_required=False).
+    async def _push_photo() -> None:
+        t0 = time.monotonic()
+        jpeg = await _fresh_view_jpeg(ud)
+        if not jpeg:
+            parts = [genai_types.Part(text=(
+                "[The glasses camera could not take a photo. Tell me briefly, in the language I spoke.]"))]
+        else:
+            parts = [
+                genai_types.Part.from_bytes(data=jpeg, mime_type="image/jpeg"),
+                genai_types.Part(text=(
+                    f"[Glasses camera photo, taken just now. Answer my question {question!r} "
+                    "from this photo only, in one short sentence, in the language I spoke.]")),
+            ]
+        rt._send_client_event(genai_types.LiveClientContent(
+            turns=[genai_types.Content(role="user", parts=parts)], turn_complete=True,
+        ))
+        logger.info("look: photo sent after %.1fs (%s)", time.monotonic() - t0,
+                    f"{len(jpeg) // 1024} KB" if jpeg else "no image")
+    asyncio.create_task(_push_photo())
+    return ToolResult("Taking the photo; it arrives as the user's next message.", reply_required=False)
+
+
+@function_tool
+async def play_music(ctx: RunContext[Userdata], query: str) -> str:
+    """Play music for the user in Apple Music on their phone: a song, artist, album,
+    playlist or mood (e.g. "Arijit Singh", "Shape of You", "relaxing music"). Put the
+    user's words for what to play in query. The call ends a few seconds later so the
+    music plays in full quality; after this tool returns, say ONE short sentence like
+    "Playing <query> on Apple Music" and nothing else."""
+    ud = ctx.userdata
+    ident = _phone_identity(ud)
+    if ident is None or ud.room is None:
+        return "The phone is not connected. Tell the user you cannot play music right now."
+    logger.info("play_music: %r", query[:120])
+    ud.tracer.emit("agent_action", tool="play_music", task=query[:200])
+    try:
+        res = await ud.room.local_participant.perform_rpc(
+            destination_identity=ident, method="music.play", payload=query[:500], response_timeout=10.0,
+        )
+    except rtc.RpcError as e:
+        if e.code == 1400:
+            return "This version of the app cannot play music. Tell the user briefly."
+        logger.info("music.play failed: %s", e)
+        return "Starting the music failed. Tell the user briefly."
+    if res != "ok":
+        return f"Could not play music: {res}. Tell the user briefly."
+    return f"Apple Music will start playing {query!r} and this call will end in a few seconds."
 
 
 @function_tool
@@ -379,11 +549,42 @@ def _gateway_url() -> str:
     return os.environ["GATEWAY_URL"].rstrip("/")
 
 
+# One shared HTTP session per event loop, so gateway calls reuse an open
+# connection instead of paying TCP + TLS setup every time (measured from the
+# Singapore phone to the US gateway: ~780 ms new vs ~250 ms reused).
+# keepalive_timeout is well under Caddy's 5-minute idle timeout, so the agent
+# drops an idle connection before the server could close it under us.
+_gw_session: aiohttp.ClientSession | None = None
+_gw_loop: asyncio.AbstractEventLoop | None = None
+
+
+class _SharedSession:
+    """Drop-in for `async with aiohttp.ClientSession() as http:` that does not
+    close the shared session on exit."""
+
+    async def __aenter__(self) -> aiohttp.ClientSession:
+        global _gw_session, _gw_loop
+        loop = asyncio.get_running_loop()
+        if _gw_session is None or _gw_session.closed or _gw_loop is not loop:
+            _gw_session = aiohttp.ClientSession(
+                connector=aiohttp.TCPConnector(keepalive_timeout=60, limit=10),
+            )
+            _gw_loop = loop
+        return _gw_session
+
+    async def __aexit__(self, *exc: object) -> None:
+        return None
+
+
+def _gateway_http() -> _SharedSession:
+    return _SharedSession()
+
+
 async def _gateway_execute(user_id: str, task: str, image_b64: str | None = None) -> str:
     payload: dict = {"messages": [{"role": "user", "content": task}]}
     if image_b64:
         payload["image"] = image_b64
-    async with aiohttp.ClientSession() as http:
+    async with _gateway_http() as http:
         async with http.post(
             f"{_gateway_url()}/v1/chat/completions",
             headers=_gateway_headers(user_id),
@@ -406,7 +607,7 @@ async def _park_result(user_id: str, task: str, result: str) -> None:
 
 async def _park_text(user_id: str, text: str) -> None:
     try:
-        async with aiohttp.ClientSession() as http:
+        async with _gateway_http() as http:
             async with http.post(
                 f"{_gateway_url()}/pending-notifications",
                 headers=_gateway_headers(user_id),
@@ -424,7 +625,7 @@ async def _apps_needing_reconnect(user_id: str) -> list[str]:
     testing-mode refresh tokens expire every 7 days by policy). Only the user
     can fix it, from Settings, so this exists to say so once per call."""
     try:
-        async with aiohttp.ClientSession() as http:
+        async with _gateway_http() as http:
             async with http.get(
                 f"{_gateway_url()}/apps",
                 headers=_gateway_headers(user_id),
@@ -443,7 +644,7 @@ async def _apps_needing_reconnect(user_id: str) -> list[str]:
 
 async def _drain_pending(user_id: str) -> list[str]:
     try:
-        async with aiohttp.ClientSession() as http:
+        async with _gateway_http() as http:
             async with http.get(
                 f"{_gateway_url()}/pending-notifications",
                 headers=_gateway_headers(user_id),
@@ -545,7 +746,7 @@ async def _push_notes_card(ctx: RunContext[Userdata], tag: str | None, notes: li
 
 
 async def _notes_call(method: str, user_id: str, payload: dict | None = None, query: str = "") -> dict:
-    async with aiohttp.ClientSession() as http:
+    async with _gateway_http() as http:
         async with http.request(
             method,
             f"{_gateway_url()}/notes{query}",
@@ -620,7 +821,7 @@ async def delete_note(ctx: RunContext[Userdata], match: str, tag: str | None = N
 
 
 async def _gateway_browse_start(user_id: str, task: str) -> dict:
-    async with aiohttp.ClientSession() as http:
+    async with _gateway_http() as http:
         async with http.post(
             f"{_gateway_url()}/browse/start",
             headers=_gateway_headers(user_id),
@@ -634,7 +835,7 @@ async def _gateway_browse_start(user_id: str, task: str) -> dict:
 
 
 async def _gateway_browse_await(user_id: str, run_id: str, task: str) -> str:
-    async with aiohttp.ClientSession() as http:
+    async with _gateway_http() as http:
         async with http.post(
             f"{_gateway_url()}/browse/await",
             headers=_gateway_headers(user_id),
@@ -834,7 +1035,10 @@ async def execute(ctx: RunContext[Userdata], task: str, attach_view: bool = Fals
     # leaves the decision to the voice model's attach_view judgment.
     mode = os.environ.get("ATTACH_VIEW_MODE", "auto")
     should_attach = attach_view if mode == "auto" else (mode == "always")
-    image_b64 = encode_latest_frame(ctx.userdata.frames) if should_attach else None
+    image_b64 = None
+    if should_attach:
+        view = await _fresh_view_jpeg(ctx.userdata)
+        image_b64 = base64.b64encode(view).decode() if view else None
     logger.info(
         "execute start: user=%s attach_view=%s image_kb=%d task=%r",
         ctx.userdata.user_id, attach_view, len(image_b64 or "") * 3 // 4096, task[:200],
@@ -956,6 +1160,17 @@ def build_llm(engine: str):
     return google.beta.realtime.RealtimeModel(
         model=os.environ.get("GEMINI_MODEL", "gemini-2.5-flash-native-audio-preview-12-2025"),
         voice=os.environ.get("GEMINI_VOICE", "Puck"),
+        # google-genai 3.x defaults the Live socket to "v1", which 404s; Live lives on v1beta.
+        api_version=os.environ.get("GEMINI_API_VERSION", "v1beta"),
+        # Answer sooner: end the user's turn after a short pause instead of
+        # waiting out background noise.
+        realtime_input_config=genai_types.RealtimeInputConfig(
+            automatic_activity_detection=genai_types.AutomaticActivityDetection(
+                end_of_speech_sensitivity=genai_types.EndSensitivity.END_SENSITIVITY_HIGH,
+                silence_duration_ms=int(os.environ.get("GEMINI_SILENCE_MS", "500")),
+                prefix_padding_ms=100,
+            ),
+        ),
         # Off unless asked: these feed the lk.transcription text streams that
         # drive the clients' live captions.
         input_audio_transcription=genai_types.AudioTranscriptionConfig(),
@@ -1125,6 +1340,14 @@ async def entrypoint(ctx: JobContext):
                 source_declared=declared_source or "", profile=profile)
 
     frames = FrameHolder()
+
+    # Open the connection used by the look tool now, so the first look is not slow.
+    async def _prewarm_look() -> None:
+        try:
+            await _get_search_client().aio.models.get(model=os.environ.get("LOOK_MODEL", "gemini-3.5-flash-lite"))
+        except Exception:
+            logger.warning("look prewarm failed", exc_info=True)
+    asyncio.create_task(_prewarm_look())
     observed_source = _watch_video(ctx, frames, tracer, declared_source)
     pump = asyncio.create_task(tracer.pump())
 
@@ -1214,6 +1437,19 @@ async def entrypoint(ctx: JobContext):
     show_card = function_tool(_show_card, name="show_card")
 
     userdata = Userdata(user_id=user_id, frames=frames, tracer=tracer, room=ctx.room)
+
+    async def _receive_photo(reader: rtc.ByteStreamReader) -> None:
+        data = bytearray()
+        async for chunk in reader:
+            data.extend(chunk)
+        waiter = userdata.photo_waiter
+        if waiter is not None and not waiter.done():
+            waiter.set_result(bytes(data))
+        logger.info("glasses photo received (%d KB)", len(data) // 1024)
+
+    ctx.room.register_byte_stream_handler(
+        "vc.photo", lambda reader, _ident: asyncio.create_task(_receive_photo(reader))
+    )
     staleness = StalenessSampler(frames)
     session = AgentSession(llm=build_llm(engine), userdata=userdata, video_sampler=staleness)
 
@@ -1246,7 +1482,7 @@ async def entrypoint(ctx: JobContext):
     await session.start(
         agent=Agent(
             instructions=INSTRUCTIONS + (ASSISTIVE_INSTRUCTIONS if profile == "assistive" else ""),
-            tools=[execute, browse, quick_search, show_card, save_note, recall_notes, delete_note],
+            tools=[look, play_music, execute, browse, quick_search, show_card, save_note, recall_notes, delete_note],
         ),
         room=ctx.room,
         # Video is opt-in (RoomInputOptions.video_enabled defaults to False);
@@ -1337,4 +1573,21 @@ async def entrypoint(ctx: JobContext):
 
 
 if __name__ == "__main__":
-    cli.run_app(WorkerOptions(entrypoint_fnc=entrypoint))
+    cli.run_app(WorkerOptions(
+        entrypoint_fnc=entrypoint,
+        # Small servers (e2-micro, 1 GB): keep one warm process and give it time to start.
+        num_idle_processes=int(os.environ.get("AGENT_IDLE_PROCESSES", "1")),
+        initialize_process_timeout=float(os.environ.get("AGENT_INIT_TIMEOUT", "60")),
+        # "thread" runs calls inside this process: about 400 MB less memory, which
+        # a 1 GB server needs. One user only, so never refuse a call for load.
+        job_executor_type=JobExecutorType(os.environ.get("AGENT_EXECUTOR", "process")),
+        load_threshold=float(os.environ.get("AGENT_LOAD_THRESHOLD", "0.7")),
+        # Health/status HTTP server (port 8081). Empty = all interfaces, which LiveKit
+        # Cloud hosting needs for health checks. The home phone sets 127.0.0.1 so the
+        # page isn't reachable from the Wi-Fi/hotspot network.
+        host=os.environ.get("AGENT_HTTP_HOST", ""),
+        # Named agents only get calls the gateway dispatches explicitly: the home
+        # phone is "visionclaw-home" (primary), LiveKit Cloud is "visionclaw-cloud"
+        # (backup). Empty = automatic dispatch to any free worker (old behaviour).
+        agent_name=os.environ.get("AGENT_NAME", ""),
+    ))

@@ -1,0 +1,5 @@
+[project]
+  subdomain = "umar-gemini-r169rq6s"
+
+[agent]
+  id = "CA_C5jBn9aTRWaH"
